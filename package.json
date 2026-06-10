@@ -1,13 +1,13 @@
 {
   "name": "wtf-devconfigs",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "",
   "author": "Wigger Boelens <me@wiggerboelens.com> (http://wiggerboelens.com/)",
   "license": "ISC",
   "dependencies": {
     "@eslint/js": "^9.38.0",
-    "@tsconfig/node22": "^22.0.5",
-    "@types/node": "^22",
+    "@tsconfig/node24": "^24.0.0",
+    "@types/node": "^24",
     "@typescript-eslint/eslint-plugin": "^8.57.2",
     "@typescript-eslint/parser": "^8.57.2",
     "eslint": "^9.39.4",
