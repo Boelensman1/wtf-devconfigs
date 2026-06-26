@@ -7,20 +7,20 @@
   "license": "ISC",
   "dependencies": {
     "@eslint/js": "^9.39.4",
-    "@tsconfig/node24": "^24.0.0",
+    "@tsconfig/node24": "^24.0.4",
     "@types/node": "^24",
-    "@typescript-eslint/eslint-plugin": "^8.62.0",
-    "@typescript-eslint/parser": "^8.62.0",
+    "@typescript-eslint/eslint-plugin": "^8.61.1",
+    "@typescript-eslint/parser": "^8.61.1",
     "eslint": "^9.39.4",
     "eslint-plugin-n": "^18.1.0",
     "eslint-plugin-react": "^7.37.5",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.3",
-    "globals": "^15.15.0",
+    "globals": "^17.6.0",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.62.0"
+    "typescript-eslint": "^8.61.1"
   },
   "devDependencies": {
-    "semver": "^7.8.5"
+    "semver": "^7.8.4"
   }
 }
