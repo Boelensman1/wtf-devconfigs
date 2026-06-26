@@ -1,4 +1,7 @@
+lint:
+	node scripts/lint.mjs
+
 publish:
 	pnpm publish
 
-.PHONY: publish
+.PHONY: lint publish
