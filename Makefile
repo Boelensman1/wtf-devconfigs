@@ -1,16 +1,18 @@
 BIN=node_modules/.bin
+INSTALLED=node_modules/.modules.yaml
 
-install:
+$(INSTALLED): package.json pnpm-lock.yaml
 	pnpm install --frozen-lockfile
+	touch $@
 
-lint: install
+lint: $(INSTALLED)
 	$(BIN)/oxfmt --check .
 	node scripts/lint.mjs
 
-format: install
+format: $(INSTALLED)
 	$(BIN)/oxfmt .
 
 publish: lint
 	pnpm publish
 
-.PHONY: install lint format publish
+.PHONY: lint format publish
