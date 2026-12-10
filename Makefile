@@ -1,13 +1,16 @@
 BIN=node_modules/.bin
 
-lint:
+install:
+	pnpm install --frozen-lockfile
+
+lint: install
 	$(BIN)/oxfmt --check .
 	node scripts/lint.mjs
 
-format:
+format: install
 	$(BIN)/oxfmt .
 
 publish: lint
 	pnpm publish
 
-.PHONY: lint format publish
+.PHONY: install lint format publish

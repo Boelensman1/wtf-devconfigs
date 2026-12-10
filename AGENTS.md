@@ -4,7 +4,7 @@ Shared oxlint presets (`oxlints/*.json`) and tsconfigs, published to npm.
 Consumers extend a preset by path:
 `"extends": ["./node_modules/wtf-devconfigs/oxlints/typescript.json"]`.
 
-- `make lint` runs `oxfmt --check .` and `scripts/lint.mjs`. The script lints
+- `make lint` runs `pnpm install --frozen-lockfile`, `oxfmt --check .` and `scripts/lint.mjs`. The script lints
   a clean and a bad fixture project per preset with
   `oxlint --type-aware --type-check`. The bad fixture has to report specific
   rules, so a broken `extends` or jsPlugin can't pass. `make format` formats.
