@@ -3,3 +3,5 @@
 flake.nix
 flake.lock
 milly.nix
+.oxfmtrc.json
+AGENTS.md

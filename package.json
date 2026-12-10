@@ -1,26 +1,24 @@
 {
   "name": "wtf-devconfigs",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "packageManager": "pnpm@12.3.2",
   "description": "",
   "author": "Wigger Boelens <me@wiggerboelens.com> (http://wiggerboelens.com/)",
   "license": "ISC",
   "dependencies": {
-    "@eslint/js": "^9",
-    "@tsconfig/node24": "^24.0.5",
+    "@tsconfig/node24": "^24.0.6",
     "@types/node": "^24",
-    "@typescript-eslint/eslint-plugin": "^8.69.0",
-    "@typescript-eslint/parser": "^8.69.0",
-    "eslint": "^9",
-    "eslint-plugin-n": "^18.3.0",
-    "eslint-plugin-react": "^7.37.5",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "eslint-plugin-react-refresh": "^0.5.6",
-    "globals": "^17.12.0",
-    "typescript": "^6",
-    "typescript-eslint": "^8.69.0"
+    "eslint-plugin-n": "^18.6.0",
+    "typescript": "^6"
+  },
+  "peerDependencies": {
+    "oxlint": ">=1.96.0",
+    "oxlint-tsgolint": ">=7.0.2008"
   },
   "devDependencies": {
-    "semver": "^7.8.5"
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "semver": "^7.8.6"
   }
 }

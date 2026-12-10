@@ -26,7 +26,7 @@
 
   milly.agentGuidance.extraMd = ''
     wtf-devconfigs in this container:
-    - Shared ESLint and tsconfig presets, published to npm as `wtf-devconfigs`.
+    - Shared oxlint and tsconfig presets, published to npm as `wtf-devconfigs`.
     - Check changes with `make lint`. Do not run `make publish`/`pnpm publish`
       unless the user asks: it publishes to the public npm registry.
   '';

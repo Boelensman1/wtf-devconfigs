@@ -1,11 +1,10 @@
 import { builtinModules, createRequire } from 'node:module'
+import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-
-import { ESLint } from 'eslint'
+import { fileURLToPath } from 'node:url'
 
 const require = createRequire(import.meta.url)
 const semver = require('semver')
@@ -14,6 +13,7 @@ const ts = require('typescript')
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const packageJsonPath = path.join(rootDir, 'package.json')
 const packageJson = JSON.parse(await fs.readFile(packageJsonPath, 'utf8'))
+const oxlintBin = path.join(rootDir, 'node_modules/.bin/oxlint')
 const checks = []
 const failures = []
 
@@ -31,98 +31,129 @@ const builtinPackageNames = new Set([
   ...builtinModules.map((moduleName) => `node:${moduleName}`),
 ])
 
-await runCheck('package imports resolve from declared dependencies', async () => {
-  const sourceFiles = [
-    ...(await findFiles(path.join(rootDir, 'eslints'), (filePath) =>
-      filePath.endsWith('.mjs'),
-    )),
-    ...(await findFiles(path.join(rootDir, '.declarations'), (filePath) =>
-      filePath.endsWith('.ts'),
-    )),
-  ]
+const presetPaths = await findFiles(path.join(rootDir, 'oxlints'), (filePath) =>
+  filePath.endsWith('.json'),
+)
+const presets = []
+for (const presetPath of presetPaths) {
+  try {
+    presets.push({
+      path: presetPath,
+      name: path.basename(presetPath, '.json'),
+      config: JSON.parse(await fs.readFile(presetPath, 'utf8')),
+    })
+  } catch (error) {
+    fail(presetPath, `preset is not valid JSON: ${error.message}`)
+  }
+}
 
-  for (const filePath of sourceFiles) {
-    const sourceText = await fs.readFile(filePath, 'utf8')
-    const imports = collectImports(filePath, sourceText)
-    const fileRequire = createRequire(pathToFileURL(filePath))
+// eslint-plugin-n only imports `eslint` for types, and oxlint runs jsPlugins
+// without ESLint, so a jsPlugin's eslint peer does not need to be installed.
+const jsPluginPackages = new Set(
+  presets.flatMap((preset) =>
+    (preset.config.jsPlugins ?? []).map(jsPluginSpecifier),
+  ),
+)
+const peersNotNeededForJsPlugins = new Set(['eslint'])
 
-    for (const specifier of imports) {
+await runCheck('preset jsPlugins are runtime dependencies', async () => {
+  for (const preset of presets) {
+    for (const plugin of preset.config.jsPlugins ?? []) {
+      const specifier = jsPluginSpecifier(plugin)
       if (isLocalSpecifier(specifier) || builtinPackageNames.has(specifier)) {
         continue
       }
 
+      // oxlint resolves jsPlugins from the preset file, so consumers never
+      // declare them: they must ship as dependencies of this package.
       const packageName = getPackageName(specifier)
-      if (packageName === packageJson.name) {
-        continue
-      }
-
-      if (!declaredPackages.has(packageName)) {
+      if (!packageJson.dependencies?.[packageName]) {
         fail(
-          filePath,
-          `"${specifier}" is imported but "${packageName}" is not declared in package.json`,
+          preset.path,
+          `jsPlugin "${specifier}" must be declared in "dependencies" of package.json`,
         )
         continue
       }
 
       try {
-        fileRequire.resolve(specifier)
+        createRequire(preset.path).resolve(specifier)
       } catch (error) {
-        fail(filePath, `"${specifier}" is declared but does not resolve: ${error.message}`)
+        fail(
+          preset.path,
+          `jsPlugin "${specifier}" does not resolve: ${error.message}`,
+        )
       }
     }
   }
 })
 
-await runCheck('declared package peer dependencies are compatible', async () => {
-  for (const packageName of Object.keys(dependencySpecs).sort()) {
-    const installedPackage = await readInstalledPackage(packageName)
-    if (!installedPackage) {
-      continue
-    }
+await runCheck(
+  'declared package peer dependencies are compatible',
+  async () => {
+    for (const packageName of Object.keys(dependencySpecs).sort()) {
+      const installedPackage = await readInstalledPackage(packageName)
+      if (!installedPackage) {
+        continue
+      }
 
-    const peerDependencies = installedPackage.manifest.peerDependencies ?? {}
-    const peerDependenciesMeta = installedPackage.manifest.peerDependenciesMeta ?? {}
+      const peerDependencies = installedPackage.manifest.peerDependencies ?? {}
+      const peerDependenciesMeta =
+        installedPackage.manifest.peerDependenciesMeta ?? {}
 
-    for (const [peerName, peerRange] of Object.entries(peerDependencies).sort()) {
-      const peerIsOptional = peerDependenciesMeta[peerName]?.optional === true
+      for (const [peerName, peerRange] of Object.entries(
+        peerDependencies,
+      ).sort()) {
+        const peerIsOptional = peerDependenciesMeta[peerName]?.optional === true
+        if (
+          jsPluginPackages.has(packageName) &&
+          peersNotNeededForJsPlugins.has(peerName)
+        ) {
+          continue
+        }
 
-      if (!declaredPackages.has(peerName)) {
-        if (!peerIsOptional) {
+        if (!declaredPackages.has(peerName)) {
+          if (!peerIsOptional) {
+            fail(
+              packageJsonPath,
+              `${formatPackage(installedPackage.manifest)} requires peer ${peerName}@${peerRange}, but "${peerName}" is not declared`,
+            )
+          }
+          continue
+        }
+
+        const installedPeer = await readInstalledPackage(peerName)
+        if (!installedPeer) {
+          continue
+        }
+
+        const peerVersion = installedPeer.manifest.version
+        if (!semver.valid(peerVersion)) {
+          fail(
+            installedPeer.packageJsonPath,
+            `${peerName} has a non-semver version "${peerVersion}"`,
+          )
+          continue
+        }
+
+        if (
+          !semver.satisfies(peerVersion, peerRange, { includePrerelease: true })
+        ) {
           fail(
             packageJsonPath,
-            `${formatPackage(installedPackage.manifest)} requires peer ${peerName}@${peerRange}, but "${peerName}" is not declared`,
+            `${formatPackage(installedPackage.manifest)} requires peer ${peerName}@${peerRange}, but ${formatPackage(installedPeer.manifest)} is installed`,
           )
         }
-        continue
-      }
-
-      const installedPeer = await readInstalledPackage(peerName)
-      if (!installedPeer) {
-        continue
-      }
-
-      const peerVersion = installedPeer.manifest.version
-      if (!semver.valid(peerVersion)) {
-        fail(
-          installedPeer.packageJsonPath,
-          `${peerName} has a non-semver version "${peerVersion}"`,
-        )
-        continue
-      }
-
-      if (!semver.satisfies(peerVersion, peerRange, { includePrerelease: true })) {
-        fail(
-          packageJsonPath,
-          `${formatPackage(installedPackage.manifest)} requires peer ${peerName}@${peerRange}, but ${formatPackage(installedPeer.manifest)} is installed`,
-        )
       }
     }
-  }
-})
+  },
+)
 
 await runCheck('tsconfigs parse and point at existing configs', async () => {
-  const configFiles = await findFiles(path.join(rootDir, 'tsconfigs'), (filePath) =>
-    path.basename(filePath).startsWith('tsconfig') && filePath.endsWith('.json'),
+  const configFiles = await findFiles(
+    path.join(rootDir, 'tsconfigs'),
+    (filePath) =>
+      path.basename(filePath).startsWith('tsconfig') &&
+      filePath.endsWith('.json'),
   )
 
   for (const configPath of configFiles) {
@@ -150,50 +181,49 @@ await runCheck('tsconfigs parse and point at existing configs', async () => {
   }
 })
 
-await runCheck('eslint configs load through ESLint', async () => {
-  const configFiles = await findFiles(path.join(rootDir, 'eslints'), (filePath) =>
-    filePath.endsWith('.mjs'),
-  )
-  const fixtureDir = await createEslintFixtureDir()
+await runCheck('oxlint presets lint fixture projects', async () => {
+  if (presets.length === 0) {
+    fail(rootDir, 'no presets found in oxlints/')
+  }
 
-  try {
-    for (const configPath of configFiles) {
-      const moduleUrl = pathToFileURL(configPath).href
-      const importedConfig = await import(moduleUrl)
+  for (const preset of presets) {
+    const fixture = getFixture(preset.name)
+    const fixtureDir = await createFixtureProject(preset, fixture)
 
-      if (importedConfig.default == null) {
-        fail(configPath, 'config must have a default export')
-        continue
-      }
-
-      const config = importedConfig.default
-      if (!Array.isArray(config) && typeof config !== 'object') {
-        fail(configPath, 'default export must be an ESLint flat config object or array')
-        continue
-      }
-
-      const fixture = getLintFixture(configPath, fixtureDir)
-      const eslint = new ESLint({
-        cwd: fixtureDir,
-        overrideConfigFile: configPath,
-        overrideConfig: getFixtureOverrideConfig(fixtureDir),
-      })
-
-      await eslint.calculateConfigForFile(fixture.filePath)
-      const results = await eslint.lintText(fixture.sourceText, {
-        filePath: fixture.filePath,
-      })
-      const messages = results.flatMap((result) => result.messages)
-
-      if (messages.length > 0) {
+    try {
+      const clean = runOxlint(fixtureDir, fixture.cleanFiles)
+      if (clean.error) {
+        fail(preset.path, `clean fixture: ${clean.error}`)
+      } else if (clean.diagnostics.length > 0) {
         fail(
-          configPath,
-          `fixture lint failed for ${relativePath(fixture.filePath, fixtureDir)}: ${messages.map(formatLintMessage).join('; ')}`,
+          preset.path,
+          `clean fixture should pass but reported: ${clean.diagnostics.map(formatDiagnosticEntry).join('; ')}`,
         )
       }
+
+      const bad = runOxlint(fixtureDir, [fixture.badFile])
+      if (bad.error) {
+        fail(preset.path, `bad fixture: ${bad.error}`)
+        continue
+      }
+
+      const reported = new Set(
+        bad.diagnostics.map((diagnostic) => diagnostic.code),
+      )
+      for (const code of fixture.expectedBadCodes) {
+        if (!reported.has(code)) {
+          fail(
+            preset.path,
+            `bad fixture did not report ${code}; got: ${[...reported].sort().join(', ') || 'nothing'}`,
+          )
+        }
+      }
+      if (bad.status === 0) {
+        fail(preset.path, 'bad fixture should make oxlint exit non-zero')
+      }
+    } finally {
+      await fs.rm(fixtureDir, { recursive: true, force: true })
     }
-  } finally {
-    await fs.rm(fixtureDir, { recursive: true, force: true })
   }
 })
 
@@ -236,120 +266,234 @@ async function findFiles(dirPath, predicate) {
   return found.sort()
 }
 
-async function createEslintFixtureDir() {
-  const fixtureDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wtf-devconfigs-lint-'))
-  const srcDir = path.join(fixtureDir, 'src')
-  const reactDir = path.join(fixtureDir, 'node_modules/react')
-  await fs.mkdir(srcDir, { recursive: true })
-  await fs.mkdir(reactDir, { recursive: true })
-  await fs.writeFile(
-    path.join(reactDir, 'package.json'),
-    JSON.stringify({ name: 'react', version: '19.0.0', main: 'index.js' }, null, 2),
+function runOxlint(fixtureDir, files) {
+  const result = spawnSync(
+    oxlintBin,
+    ['--type-aware', '--type-check', '--format', 'json', ...files],
+    { cwd: fixtureDir, encoding: 'utf8', timeout: 120_000 },
   )
-  await fs.writeFile(path.join(reactDir, 'index.js'), "module.exports = { version: '19.0.0' }\n")
 
-  await fs.writeFile(
-    path.join(fixtureDir, 'tsconfig.json'),
-    JSON.stringify(
+  if (result.error) {
+    return { error: result.error.message }
+  }
+  if (result.signal) {
+    return {
+      error: `oxlint was killed by ${result.signal}: ${result.stderr.trim()}`,
+    }
+  }
+
+  const jsonStart = result.stdout.indexOf('{')
+  try {
+    const output = JSON.parse(result.stdout.slice(jsonStart))
+    return { status: result.status, diagnostics: output.diagnostics }
+  } catch {
+    return {
+      error: `oxlint exited ${result.status} without JSON output: ${(result.stderr || result.stdout).trim()}`,
+    }
+  }
+}
+
+// Builds a project laid out the way a pnpm consumer's is: a real node_modules
+// directory with one link per package, the preset reached through
+// node_modules/wtf-devconfigs. Do not replace node_modules with a single
+// symlink to this repo's node_modules: tsgolint 7.0.2009 then grows without
+// bound (16GB+) even on a one-file project.
+async function createFixtureProject(preset, fixture) {
+  const fixtureDir = await fs.mkdtemp(
+    path.join(os.tmpdir(), `wtf-devconfigs-${preset.name}-`),
+  )
+  const nodeModules = path.join(fixtureDir, 'node_modules')
+  await fs.mkdir(path.join(nodeModules, '.bin'), { recursive: true })
+
+  await fs.symlink(rootDir, path.join(nodeModules, 'wtf-devconfigs'), 'dir')
+  await linkPackage(nodeModules, 'oxlint-tsgolint')
+  await fs.symlink(
+    await fs.realpath(path.join(rootDir, 'node_modules/.bin/tsgolint')),
+    path.join(nodeModules, '.bin/tsgolint'),
+  )
+  for (const packageName of fixture.linkedPackages) {
+    await linkPackage(nodeModules, packageName)
+  }
+
+  const files = {
+    '.gitignore': 'node_modules\n',
+    '.oxlintrc.json': JSON.stringify(
       {
-        compilerOptions: {
-          allowJs: true,
-          jsx: 'react-jsx',
-          module: 'ESNext',
-          moduleResolution: 'bundler',
-          noEmit: true,
-          strict: true,
-          target: 'ES2020',
-        },
-        include: ['src/**/*'],
+        extends: [`./node_modules/wtf-devconfigs/oxlints/${preset.name}.json`],
       },
       null,
       2,
     ),
-  )
-  await fs.writeFile(
-    path.join(fixtureDir, 'tsconfig.node.json'),
-    JSON.stringify(
+    'package.json': JSON.stringify(
       {
-        compilerOptions: {
-          module: 'NodeNext',
-          moduleResolution: 'NodeNext',
-          noEmit: true,
-          strict: true,
-          target: 'ES2020',
-        },
-        include: ['src/**/*'],
+        name: `fixture-${preset.name}`,
+        version: '0.0.0',
+        private: true,
+        type: 'module',
+        engines: { node: '>=24' },
+        dependencies: fixture.dependencies,
       },
       null,
       2,
     ),
-  )
-  await fs.writeFile(
-    path.join(srcDir, 'react-shim.d.ts'),
-    [
-      'declare namespace JSX {',
-      '  type Element = { readonly __jsxElement?: unique symbol }',
-      '  interface IntrinsicElements {',
-      '    main: { children?: unknown }',
-      '  }',
-      '}',
-      "declare module 'react/jsx-runtime' {",
-      '  export function jsx(type: unknown, props: unknown, key?: unknown): JSX.Element',
-      '  export function jsxs(type: unknown, props: unknown, key?: unknown): JSX.Element',
-      '  export const Fragment: unique symbol',
-      '}',
-      '',
-    ].join('\n'),
-  )
+    'tsconfig.json': JSON.stringify(fixture.tsconfig, null, 2),
+    ...fixture.files,
+  }
 
-  for (const fixture of Object.values(getLintFixtures(fixtureDir))) {
-    await fs.writeFile(fixture.filePath, fixture.sourceText)
+  for (const [relativeFile, content] of Object.entries(files)) {
+    const filePath = path.join(fixtureDir, relativeFile)
+    await fs.mkdir(path.dirname(filePath), { recursive: true })
+    await fs.writeFile(
+      filePath,
+      content.endsWith('\n') ? content : `${content}\n`,
+    )
   }
 
   return fixtureDir
 }
 
-function collectImports(filePath, sourceText) {
-  const scriptKind = filePath.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS
-  const sourceFile = ts.createSourceFile(
-    filePath,
-    sourceText,
-    ts.ScriptTarget.Latest,
-    true,
-    scriptKind,
+async function linkPackage(nodeModules, packageName) {
+  const target = path.join(nodeModules, packageName)
+  await fs.mkdir(path.dirname(target), { recursive: true })
+  await fs.symlink(
+    await fs.realpath(path.join(rootDir, 'node_modules', packageName)),
+    target,
+    'dir',
   )
-  const imports = new Set()
+}
 
-  visit(sourceFile)
-  return imports
-
-  function visit(node) {
-    if (
-      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
-      node.moduleSpecifier &&
-      ts.isStringLiteralLike(node.moduleSpecifier)
-    ) {
-      imports.add(node.moduleSpecifier.text)
+function getFixture(presetName) {
+  if (presetName === 'vite-react') {
+    return {
+      linkedPackages: [],
+      dependencies: { react: '19.0.0' },
+      tsconfig: {
+        compilerOptions: {
+          jsx: 'react-jsx',
+          lib: ['ES2022', 'DOM'],
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          noEmit: true,
+          strict: true,
+          target: 'ES2022',
+          types: [],
+        },
+        include: ['src'],
+      },
+      files: {
+        'node_modules/react/package.json': JSON.stringify({
+          name: 'react',
+          version: '19.0.0',
+          types: 'index.d.ts',
+        }),
+        'node_modules/react/index.d.ts': [
+          'export function useState<T>(initial: T): [T, (next: T) => void]',
+          'export function useEffect(effect: () => void, deps?: unknown[]): void',
+        ].join('\n'),
+        'node_modules/react/jsx-runtime.d.ts': [
+          'export namespace JSX {',
+          '  type Element = { readonly __jsxElement?: unique symbol }',
+          '  interface IntrinsicElements {',
+          '    main: { children?: unknown }',
+          '  }',
+          '}',
+          'export function jsx(type: unknown, props: unknown, key?: unknown): JSX.Element',
+          'export function jsxs(type: unknown, props: unknown, key?: unknown): JSX.Element',
+          'export const Fragment: unique symbol',
+        ].join('\n'),
+        'src/App.tsx': [
+          "import { useState } from 'react'",
+          '',
+          'export function App() {',
+          '  const [count] = useState(0)',
+          "  const title: HTMLElement | null = document.querySelector('h1')",
+          '  return (',
+          '    <main>',
+          '      {count}',
+          '      {title?.id}',
+          '    </main>',
+          '  )',
+          '}',
+        ].join('\n'),
+        'src/Bad.tsx': [
+          "import { useState } from 'react'",
+          '',
+          'async function save(): Promise<void> {',
+          '  await Promise.resolve()',
+          '}',
+          '',
+          'export function Bad({ flag, value }: { flag: boolean; value: any }) {',
+          '  if (flag) {',
+          '    useState(0)',
+          '  }',
+          '  save()',
+          '  return <main>{String(value)}</main>',
+          '}',
+        ].join('\n'),
+      },
+      cleanFiles: ['src/App.tsx'],
+      badFile: 'src/Bad.tsx',
+      expectedBadCodes: [
+        'typescript(no-floating-promises)',
+        'typescript(no-explicit-any)',
+        'react-hooks(rules-of-hooks)',
+      ],
     }
+  }
 
-    if (
-      ts.isImportTypeNode(node) &&
-      ts.isLiteralTypeNode(node.argument) &&
-      ts.isStringLiteralLike(node.argument.literal)
-    ) {
-      imports.add(node.argument.literal.text)
-    }
-
-    if (
-      ts.isCallExpression(node) &&
-      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-      node.arguments.length === 1 &&
-      ts.isStringLiteralLike(node.arguments[0])
-    ) {
-      imports.add(node.arguments[0].text)
-    }
-
-    ts.forEachChild(node, visit)
+  return {
+    linkedPackages: ['@types/node'],
+    dependencies: {},
+    tsconfig: {
+      compilerOptions: {
+        module: 'NodeNext',
+        moduleResolution: 'NodeNext',
+        noEmit: true,
+        strict: true,
+        target: 'ES2024',
+        types: ['node'],
+      },
+      include: ['src'],
+    },
+    files: {
+      // Present in node_modules (as shamefullyHoist would leave it) but not
+      // declared in package.json: only n/no-extraneous-import catches this.
+      'node_modules/hoisted-only/package.json': JSON.stringify({
+        name: 'hoisted-only',
+        version: '1.0.0',
+        type: 'module',
+        exports: { types: './index.d.ts', default: './index.js' },
+      }),
+      'node_modules/hoisted-only/index.js': 'export const value = 1',
+      'node_modules/hoisted-only/index.d.ts':
+        'export declare const value: number',
+      'src/index.ts': [
+        "import { readFile } from 'node:fs/promises'",
+        '',
+        'export async function load(file: string): Promise<string> {',
+        "  return readFile(file, 'utf8')",
+        '}',
+      ].join('\n'),
+      'src/bad.ts': [
+        "import { value as hoisted } from 'hoisted-only'",
+        '',
+        'async function save(): Promise<void> {',
+        '  await Promise.resolve()',
+        '}',
+        '',
+        'export function run(input: any): number {',
+        '  save()',
+        '  return hoisted + Number(input)',
+        '}',
+      ].join('\n'),
+    },
+    cleanFiles: ['src/index.ts'],
+    badFile: 'src/bad.ts',
+    expectedBadCodes: [
+      'typescript(no-floating-promises)',
+      'typescript(no-explicit-any)',
+      'n(no-extraneous-import)',
+    ],
   }
 }
 
@@ -363,7 +507,10 @@ async function readInstalledPackage(packageName) {
     packageManifestCache.set(packageName, installedPackage)
     return installedPackage
   } catch (error) {
-    fail(packageJsonPath, `could not read installed package "${packageName}": ${error.message}`)
+    fail(
+      packageJsonPath,
+      `could not read installed package "${packageName}": ${error.message}`,
+    )
     packageManifestCache.set(packageName, null)
     return null
   }
@@ -371,7 +518,9 @@ async function readInstalledPackage(packageName) {
 
 async function readPackageJson(packageName) {
   const resolvedPackageJsonPath = await resolvePackageJsonPath(packageName)
-  const manifest = JSON.parse(await fs.readFile(resolvedPackageJsonPath, 'utf8'))
+  const manifest = JSON.parse(
+    await fs.readFile(resolvedPackageJsonPath, 'utf8'),
+  )
   return {
     manifest,
     packageJsonPath: resolvedPackageJsonPath,
@@ -426,7 +575,9 @@ function checkExtends(configPath, extendsValue) {
     return
   }
 
-  const extendedConfigs = Array.isArray(extendsValue) ? extendsValue : [extendsValue]
+  const extendedConfigs = Array.isArray(extendsValue)
+    ? extendsValue
+    : [extendsValue]
   for (const extendedConfig of extendedConfigs) {
     if (typeof extendedConfig !== 'string') {
       fail(configPath, '"extends" entries must be strings')
@@ -481,7 +632,7 @@ function resolveConfigSpecifier(fromPath, specifier) {
   }
 
   try {
-    return createRequire(pathToFileURL(fromPath)).resolve(specifier)
+    return createRequire(fromPath).resolve(specifier)
   } catch {
     return null
   }
@@ -502,6 +653,12 @@ function formatDiagnostic(diagnostic) {
   return ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')
 }
 
+function formatDiagnosticEntry(diagnostic) {
+  const span = diagnostic.labels?.[0]?.span
+  const location = span ? `${span.line}:${span.column}` : 'unknown location'
+  return `${diagnostic.code} at ${diagnostic.filename}:${location}: ${diagnostic.message}`
+}
+
 function fail(filePath, message) {
   failures.push({ filePath, message })
 }
@@ -510,42 +667,8 @@ function formatPackage(manifest) {
   return `${manifest.name}@${manifest.version}`
 }
 
-function formatLintMessage(message) {
-  const ruleId = message.ruleId ?? 'fatal'
-  const location =
-    message.line != null && message.column != null
-      ? `${message.line}:${message.column}`
-      : 'unknown location'
-  return `${ruleId} at ${location}: ${message.message}`
-}
-
-function getFixtureOverrideConfig(fixtureDir) {
-  return {
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.json', './tsconfig.node.json'],
-        tsconfigRootDir: fixtureDir,
-      },
-    },
-  }
-}
-
-function getLintFixture(configPath, fixtureDir) {
-  const fixtures = getLintFixtures(fixtureDir)
-  return path.basename(configPath).includes('vite') ? fixtures.viteReact : fixtures.typescript
-}
-
-function getLintFixtures(fixtureDir) {
-  return {
-    typescript: {
-      filePath: path.join(fixtureDir, 'src/index.ts'),
-      sourceText: 'export const value = 1\n',
-    },
-    viteReact: {
-      filePath: path.join(fixtureDir, 'src/App.tsx'),
-      sourceText: 'export function App() { return <main>Hello</main> }\n',
-    },
-  }
+function jsPluginSpecifier(plugin) {
+  return typeof plugin === 'string' ? plugin : plugin.specifier
 }
 
 function getPackageName(specifier) {
