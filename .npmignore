@@ -1,0 +1,5 @@
+.pnpm-store/
+*.tsbuildinfo
+flake.nix
+flake.lock
+milly.nix
